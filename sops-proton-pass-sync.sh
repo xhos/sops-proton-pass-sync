@@ -53,6 +53,7 @@ get_value() {
 create_ssh_item() {
   local title="$1" value="$2"
   local keyfile="$WORK/$(printf '%s' "$title" | tr '/' '_').key"
+  local rc=0
 
   printf '%s\n' "$value" > "$keyfile"
   chmod 600 "$keyfile"
@@ -60,14 +61,15 @@ create_ssh_item() {
   if pass-cli item create ssh-key import \
       --from-private-key "$keyfile" \
       --vault-name "$VAULT_NAME" \
-      --title "$title" >/dev/null 2>&1; then
+      --title "$title" >/dev/null; then
     echo "  + $title (ssh-key)"
   else
     echo "  ssh-key import failed, storing as login" >&2
-    create_login_item "$title" "$value"
+    create_login_item "$title" "$value" || rc=1
   fi
 
   shred -u "$keyfile" 2>/dev/null || rm -f "$keyfile"
+  return "$rc"
 }
 
 # pass the value via json on stdin via --from-template
@@ -80,11 +82,12 @@ create_login_item() {
       '{"title":$title,"password":$password}' |
       pass-cli item create login \
         --vault-name "$VAULT_NAME" \
-        --from-template - >/dev/null 2>&1; then
+        --from-template - >/dev/null; then
     echo "  + $title"
   else
     echo "  FAILED: $title" >&2
     ERRORS=$((ERRORS + 1))
+    return 1
   fi
 }
 
@@ -99,11 +102,12 @@ create_item() {
 
 delete_item() {
   local title="$1" share_id="$2" item_id="$3"
-  if pass-cli item delete --share-id "$share_id" --item-id "$item_id" >/dev/null 2>&1; then
+  if pass-cli item delete --share-id "$share_id" --item-id "$item_id" >/dev/null; then
     echo "  - $title"
   else
     echo "  FAILED to delete: $title" >&2
     ERRORS=$((ERRORS + 1))
+    return 1
   fi
 }
 
@@ -143,13 +147,21 @@ mkdir -p "$CACHE_DIR"
 [[ -f "$HASH_FILE" ]] && cp "$HASH_FILE" "$WORK/old_hashes.json" \
                        || echo '{}' > "$WORK/old_hashes.json"
 
-if pass-cli item list "$VAULT_NAME" --output json > "$WORK/vault_raw.json" 2>/dev/null; then
+# any lookup failure must abort: treating it as an empty vault duplicates every item
+pass-cli vault list --output json > "$WORK/vaults.json" \
+  || { echo "error: could not list vaults" >&2; exit 1; }
+vault_exists=$(jq --arg n "$VAULT_NAME" '.vaults | map(.name) | index($n) != null' "$WORK/vaults.json") \
+  || { echo "error: could not parse vault list" >&2; exit 1; }
+
+if [[ "$vault_exists" == "true" ]]; then
+  pass-cli item list "$VAULT_NAME" --output json > "$WORK/vault_raw.json" \
+    || { echo "error: could not list items in $VAULT_NAME" >&2; exit 1; }
   jq '
-    (.items // [])
-    | map({key: .content.title, value: {share_id: .share_id, item_id: .id}})
+    .items
+    | map({key: (.title // error("item without a title")), value: {share_id: .share_id, item_id: .id}})
     | from_entries
-  ' "$WORK/vault_raw.json" > "$WORK/vault.json" 2>/dev/null \
-    || echo '{}' > "$WORK/vault.json"
+  ' "$WORK/vault_raw.json" > "$WORK/vault.json" \
+    || { echo "error: could not parse items in $VAULT_NAME" >&2; exit 1; }
 else
   echo "creating vault: $VAULT_NAME"
   pass-cli vault create --name "$VAULT_NAME" >/dev/null
@@ -158,6 +170,7 @@ fi
 
 # 3. sync
 CREATED=0; UPDATED=0; DELETED=0; SKIPPED=0
+: > "$WORK/failed"
 
 while read -r key; do
   new_hash=$(jq -r --arg k "$key" '.[$k].hash' "$WORK/desired.json")
@@ -165,8 +178,11 @@ while read -r key; do
   in_vault=$(jq -e --arg k "$key" 'has($k)' "$WORK/vault.json" >/dev/null 2>&1 && echo yes || echo no)
 
   if [[ "$in_vault" == "no" ]]; then
-    create_item "$key" "$(get_value "$key")"
-    CREATED=$((CREATED + 1))
+    if create_item "$key" "$(get_value "$key")"; then
+      CREATED=$((CREATED + 1))
+    else
+      echo "$key" >> "$WORK/failed"
+    fi
 
   elif [[ "$new_hash" == "$old_hash" ]]; then
     SKIPPED=$((SKIPPED + 1))
@@ -176,9 +192,12 @@ while read -r key; do
     share_id=$(jq -r --arg k "$key" '.[$k].share_id' "$WORK/vault.json")
     item_id=$(jq  -r --arg k "$key" '.[$k].item_id'  "$WORK/vault.json")
 
-    delete_item "$key" "$share_id" "$item_id"
-    create_item "$key" "$(get_value "$key")"
-    UPDATED=$((UPDATED + 1))
+    if delete_item "$key" "$share_id" "$item_id" &&
+       create_item "$key" "$(get_value "$key")"; then
+      UPDATED=$((UPDATED + 1))
+    else
+      echo "$key" >> "$WORK/failed"
+    fi
   fi
 done < <(jq -r 'keys[]' "$WORK/desired.json")
 
@@ -190,13 +209,16 @@ while read -r key; do
     share_id=$(jq -r --arg k "$key" '.[$k].share_id' "$WORK/vault.json")
     item_id=$(jq  -r --arg k "$key" '.[$k].item_id'  "$WORK/vault.json")
 
-    delete_item "$key" "$share_id" "$item_id"
-    DELETED=$((DELETED + 1))
+    if delete_item "$key" "$share_id" "$item_id"; then
+      DELETED=$((DELETED + 1))
+    fi
   fi
 done < <(jq -r 'keys[]' "$WORK/vault.json")
 
-# 4. persist hash cache
-jq 'map_values(.hash)' "$WORK/desired.json" > "$HASH_FILE"
+# 4. persist hash cache, leaving out failed secrets so the next run retries them
+jq --rawfile failed "$WORK/failed" \
+  'delpaths($failed | split("\n") | map(select(. != "") | [.])) | map_values(.hash)' \
+  "$WORK/desired.json" > "$HASH_FILE"
 
 echo "done: $CREATED created, $UPDATED updated, $DELETED deleted, $SKIPPED unchanged"
 [[ "$ERRORS" -eq 0 ]] || { echo "$ERRORS error(s) occurred" >&2; exit 1; }
