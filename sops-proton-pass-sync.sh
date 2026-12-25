@@ -102,7 +102,7 @@ create_item() {
 
 delete_item() {
   local title="$1" share_id="$2" item_id="$3"
-  if pass-cli item delete --share-id "$share_id" --item-id "$item_id" >/dev/null; then
+  if pass-cli item delete --share-id="$share_id" --item-id="$item_id" >/dev/null; then
     echo "  - $title"
   else
     echo "  FAILED to delete: $title" >&2
